@@ -20,6 +20,16 @@
 <div id="oppbar"><span id="oppname"></span></div>
 <div id="board" aria-label="チェス盤"></div>
 <div id="plybar"><span id="meta"></span></div>
+<div id="reviewpanel" hidden>
+  <div id="reviewbar" class="row btns">
+    <button id="rfirst">⏮</button><button id="rprev">◀</button><button id="rnext">▶</button><button id="rlast">⏭</button><button id="rexit">検討終了</button>
+  </div>
+  <div id="evbar"><div id="evw"></div></div>
+  <div id="evtxt">解析中…</div>
+  <button id="fullbtn" class="wide">全手解析（評価グラフ・悪手チェック）</button>
+  <div id="graph"></div>
+  <div id="blist"></div>
+</div>
 
 <section id="controls">
   <div class="row">
@@ -33,6 +43,10 @@
     <button id="undo">1手戻す</button>
     <button id="flip">反転</button>
     <button id="resign">投了</button>
+  </div>
+  <div class="row btns">
+    <button id="review">盤面を検討</button>
+    <button id="kifu">棋譜・Lichess</button>
   </div>
   <div class="row small">
     <label><input type="checkbox" id="hint"> 最終手を表示</label>

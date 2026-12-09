@@ -18,6 +18,8 @@ let engineReady = false;
 let worker;
 let waiter = null;          // 'bestmove' 待ち
 let eloMin = 1320, eloMax = 3190;
+let rv = null, rvHist = [], rvFens = [];   // 検討モード（null=通常）
+let dismissible = false;
 
 const S = {
   elo: store.get('elo', 1500),
@@ -78,12 +80,14 @@ function sqName(file, rank){ return 'abcdefgh'[file] + (rank + 1); }
 
 function render(){
   const b = $('board'); b.innerHTML = '';
-  const board = game.board();
+  const G = rv === null ? game : new Chess(rvFens[rv]);
+  const LM = rv === null ? lastMove : (rv > 0 ? rvHist[rv-1] : null);
+  const board = G.board();
   const targets = new Map();
-  if (selected) for (const m of game.moves({ square: selected, verbose: true })) targets.set(m.to, m);
+  if (selected && rv === null) for (const m of game.moves({ square: selected, verbose: true })) targets.set(m.to, m);
   let kingSq = null;
-  if (game.inCheck()) {
-    for (let r=0;r<8;r++) for (let f=0;f<8;f++){ const p=board[r][f]; if (p && p.type==='k' && p.color===game.turn()) kingSq = p.square; }
+  if (G.inCheck()) {
+    for (let r=0;r<8;r++) for (let f=0;f<8;f++){ const p=board[r][f]; if (p && p.type==='k' && p.color===G.turn()) kingSq = p.square; }
   }
   for (let i=0;i<64;i++){
     const row = Math.floor(i/8), col = i%8;
@@ -94,7 +98,7 @@ function render(){
     const d = document.createElement('div');
     d.className = 'sq ' + ((f + r) % 2 === 0 ? 'd' : 'l');
     d.dataset.sq = name;
-    if (S.hint && lastMove && (lastMove.from===name || lastMove.to===name)) d.classList.add('last');
+    if ((S.hint || rv !== null) && LM && (LM.from===name || LM.to===name)) d.classList.add('last');
     if (selected === name) d.classList.add('sel');
     if (kingSq === name) d.classList.add('chk');
     if (targets.has(name)) { d.classList.add('tgt'); if (p) d.classList.add('cap'); }
@@ -108,7 +112,14 @@ function render(){
     b.appendChild(d);
   }
   $('oppname').textContent = `相手: Stockfish ${S.elo}  ／  あなた: ${myColor==='w'?'白':'黒'}`;
-  $('meta').textContent = over ? '' : (thinking ? '相手が考え中…' : (game.turn()===myColor ? 'あなたの番です' : ''));
+  if (rv !== null) {
+    const n = rvHist.length;
+    $('meta').textContent = rv === 0 ? `検討中：開始局面（全${n}手）` : `検討中：${rv}/${n}手目  ${Math.ceil(rv/2)}${rv%2?'.':'...'} ${rvHist[rv-1].san}${fullMarks[rv]||''}`;
+  } else {
+    $('meta').textContent = over ? ('対局終了：' + store.get('resulttext', '')) : (thinking ? '相手が考え中…' : (game.turn()===myColor ? 'あなたの番です' : ''));
+  }
+  $('reviewpanel').hidden = rv === null;
+  updGraphCur();
   $('myrate').textContent = `推定レート ${Math.round(S.rate)}（${S.games}局）`;
 }
 
@@ -123,21 +134,28 @@ function save(){ store.set('pgn', game.pgn()); store.set('myColor', myColor); st
 
 function restoreOrNew(){
   const pgn = store.get('pgn', '');
-  if (pgn && !store.get('over', false)) {
+  if (pgn) {
     try {
       game = new Chess(); game.loadPgn(pgn); myColor = store.get('myColor', 'w');
       const h = game.history({ verbose: true }); lastMove = h.length ? h[h.length-1] : null;
-      flipped = myColor === 'b'; over = false;
-      render(); afterMove(); return;
+      flipped = myColor === 'b'; over = !!store.get('over', false);
+      render(); if (!over) afterMove(); return;
     } catch {}
   }
   newGame();
 }
 
 function newGame(){
-  game = new Chess(); over = false; thinking = false; selected = null; lastMove = null;
+  game = new Chess(); over = false; thinking = false; selected = null; lastMove = null; rv = null;
   myColor = Math.random() < 0.5 ? 'w' : 'b';
   flipped = myColor === 'b';
+  const me = 'Me', sf = `Stockfish (UCI_Elo ${S.elo})`;
+  game.setHeader('Event', '通勤チェス');
+  game.setHeader('Site', '?');
+  game.setHeader('Date', new Date().toLocaleDateString('sv').replace(/-/g, '.'));
+  game.setHeader('White', myColor === 'w' ? me : sf);
+  game.setHeader('Black', myColor === 'w' ? sf : me);
+  store.set('resulttext', '');
   render(); save(); afterMove();
 }
 
@@ -168,7 +186,11 @@ function checkEnd(){
 
 function finish(text, score){
   if (over) return;
-  over = true; save();
+  over = true;
+  const pr = score === 0.5 ? '1/2-1/2' : ((score === 1) === (myColor === 'w') ? '1-0' : '0-1');
+  game.setHeader('Result', pr);
+  store.set('resulttext', text);
+  save();
   const exp = 1 / (1 + Math.pow(10, (S.elo - S.rate) / 400));
   const K = S.games < 20 ? 40 : 24;
   const before = S.rate;
@@ -180,8 +202,11 @@ function finish(text, score){
   store.set('rate', S.rate); store.set('games', S.games); store.set('hist', S.hist); store.set('elo', S.elo);
   showElo(); renderLog(); render();
   const diff = Math.round(S.rate - before);
-  dialog(text, `<p>推定レート ${Math.round(before)} → ${Math.round(S.rate)}（${diff>=0?'+':''}${diff}）${S.auto?`<br>次の相手: ${S.elo}`:''}</p><button id="again" style="font-size:15px">次の対局</button>`);
+  dialog(text, `<p>推定レート ${Math.round(before)} → ${Math.round(S.rate)}（${diff>=0?'+':''}${diff}）${S.auto?`<br>次の相手: ${S.elo}`:''}</p>
+    <button id="rvb" class="sm">盤面を検討</button><button id="pgnb" class="sm">棋譜・Lichess</button><button id="again" class="sm">次の対局</button>`, true);
   $('again').onclick = () => { closeDialog(); newGame(); };
+  $('rvb').onclick = () => { closeDialog(); startReview(); };
+  $('pgnb').onclick = () => { closeDialog(); showPgn(); };
 }
 
 const clampElo = v => Math.min(eloMax, Math.max(eloMin, v));
@@ -193,7 +218,7 @@ function renderLog(){
 
 /* ---------- Input ---------- */
 $('board').addEventListener('click', ev => {
-  const sqEl = ev.target.closest('.sq'); if (!sqEl || over || thinking || !engineReady) return;
+  const sqEl = ev.target.closest('.sq'); if (!sqEl || over || thinking || !engineReady || rv !== null) return;
   if (game.turn() !== myColor) return;
   const name = sqEl.dataset.sq;
   const piece = game.get(name);
@@ -220,8 +245,174 @@ function choosePromotion(from, to){
   };
 }
 
-function dialog(title, html){ $('dtitle').textContent = title; $('dbody').innerHTML = html; $('dbody').onclick = null; $('dialog').hidden = false; }
+function dialog(title, html, dis = false){ dismissible = dis; $('dtitle').textContent = title; $('dbody').innerHTML = html; $('dbody').onclick = null; $('dialog').hidden = false; }
+$('dialog').addEventListener('click', e => { if (e.target === $('dialog') && dismissible) closeDialog(); });
 function closeDialog(){ $('dialog').hidden = true; }
+
+/* ---------- 検討・棋譜 ---------- */
+function startReview(){
+  rvHist = game.history({ verbose: true });
+  const g = new Chess(); rvFens = [g.fen()];
+  for (const m of rvHist) { g.move(m.san); rvFens.push(g.fen()); }
+  rv = rvHist.length; selected = null;
+  fullToken++; fullRunning = false; fullEv = []; fullMarks = [];
+  $('graph').innerHTML = ''; $('blist').innerHTML = ''; $('fullbtn').textContent = '全手解析（評価グラフ・悪手チェック）';
+  render(); evalCurrent();
+}
+function stepReview(to){ if (rv === null) return; rv = Math.max(0, Math.min(rvHist.length, to)); render(); evalCurrent(); }
+$('rfirst').onclick = () => stepReview(0);
+$('rprev').onclick = () => stepReview(rv - 1);
+$('rnext').onclick = () => stepReview(rv + 1);
+$('rlast').onclick = () => stepReview(rvHist.length);
+$('rexit').onclick = () => { rv = null; evalToken++; fullToken++; fullRunning = false; if (aBusy) { aw.postMessage('stop'); aStopped = true; } render(); };
+
+/* ---------- 評価値（別Workerで解析） ---------- */
+let aw = null, aBusy = false, aCur = null, aStopped = false, aChain = Promise.resolve();
+let evalToken = 0, fullToken = 0, fullRunning = false, fullEv = [], fullMarks = [];
+const evalCache = new Map();   // fen -> {cp, mate, best, depth}  すべて白視点
+
+function getAw(){
+  if (aw) return aw;
+  aw = new Worker('sf.js');
+  aw.onmessage = ev => {
+    const line = typeof ev.data === 'string' ? ev.data : '';
+    if (!aCur) return;
+    if (line.startsWith('info') && line.includes(' score ') && !/bound/.test(line)) {
+      const m = line.match(/score (cp|mate) (-?\d+)/), d = line.match(/ depth (\d+)/), pv = line.match(/ pv (\S+)/);
+      if (m) { aCur.score = { type: m[1], v: +m[2] }; if (d) aCur.depth = +d[1]; if (pv) aCur.best = pv[1]; }
+    } else if (line.startsWith('bestmove')) {
+      const c = aCur; aCur = null; aBusy = false;
+      c.done(line.split(' ')[1]);
+    }
+  };
+  aw.postMessage('uci');
+  return aw;
+}
+function runEngine(fen, ms){
+  return new Promise(resolve => {
+    const w = getAw(), sign = fen.split(' ')[1] === 'w' ? 1 : -1;
+    aBusy = true; aStopped = false;
+    aCur = { score: null, depth: 0, best: null, done: bm => {
+      const c = lastCur;
+      resolve(c.score ? { cp: c.score.type === 'cp' ? sign * c.score.v : null, mate: c.score.type === 'mate' ? sign * c.score.v : null,
+        best: c.best || (bm && bm !== '(none)' ? bm : null), depth: c.depth, partial: aStopped } : null);
+    } };
+    lastCur = aCur;
+    w.postMessage('position fen ' + fen);
+    w.postMessage('go movetime ' + ms);
+  });
+}
+let lastCur = null;
+
+function analyze(fen, ms){
+  if (evalCache.has(fen)) return Promise.resolve(evalCache.get(fen));
+  const t = aChain.then(async () => {
+    if (evalCache.has(fen)) return evalCache.get(fen);
+    const g = new Chess(fen);
+    let r;
+    if (g.isCheckmate()) r = { cp: g.turn() === 'w' ? -10000 : 10000, mate: 0, best: null, depth: 0 };
+    else if (g.isGameOver()) r = { cp: 0, mate: null, best: null, depth: 0 };
+    else { r = await runEngine(fen, ms); if (r && r.partial) return r; }
+    if (r) evalCache.set(fen, r);
+    return r;
+  });
+  aChain = t.catch(() => {});
+  return t;
+}
+const val = r => !r ? 0 : (r.mate !== null ? (r.mate === 0 ? r.cp : Math.sign(r.mate) * (10000 - Math.abs(r.mate))) : r.cp);
+function fmtEval(r){
+  if (!r) return '…';
+  if (r.mate !== null) return r.mate === 0 ? 'チェックメイト' : (r.mate > 0 ? '+' : '-') + '#' + Math.abs(r.mate);
+  const p = r.cp / 100; return (p >= 0 ? '+' : '') + p.toFixed(2);
+}
+function sanOf(fen, uci){
+  try { const g = new Chess(fen); return g.move({ from: uci.slice(0,2), to: uci.slice(2,4), promotion: uci[4] }).san; } catch { return uci; }
+}
+function showEval(r, fen){
+  const v = Math.max(-1500, Math.min(1500, val(r)));
+  $('evw').style.width = (100 / (1 + Math.exp(-v / 300))) + '%';
+  $('evtxt').textContent = r ? `評価 ${fmtEval(r)}（+は白有利）　最善手 ${r.best ? sanOf(fen, r.best) : '-'}　深さ${r.depth}` : '解析中…';
+}
+function evalCurrent(){
+  if (rv === null) return;
+  const fen = rvFens[rv], tk = ++evalToken;
+  if (evalCache.has(fen)) { showEval(evalCache.get(fen), fen); return; }
+  showEval(null, fen);
+  if (fullRunning) return;           // 全手解析中は結果が入り次第更新される
+  if (aBusy) { aw.postMessage('stop'); aStopped = true; }
+  analyze(fen, 700).then(r => { if (tk === evalToken && rv !== null && rvFens[rv] === fen) showEval(r, fen); });
+}
+
+async function fullAnalyze(){
+  if (rv === null || fullRunning) return;
+  const tk = ++fullToken, fens = rvFens.slice(), hist = rvHist.slice(), n = fens.length;
+  fullRunning = true; evalToken++;
+  if (aBusy) { aw.postMessage('stop'); aStopped = true; }
+  const ev = [];
+  for (let i = 0; i < n; i++) {
+    $('fullbtn').textContent = `解析中 ${i+1}/${n}`;
+    const r = await analyze(fens[i], 400);
+    if (tk !== fullToken) return;
+    ev.push(r);
+    if (rv !== null && rvFens[rv] === fens[i]) showEval(r, fens[i]);
+  }
+  fullRunning = false; fullEv = ev; fullMarks = [];
+  $('fullbtn').textContent = '全手解析をやり直す';
+  const cl = v => Math.max(-1500, Math.min(1500, v));
+  const W = 360, H = 80, dn = Math.max(1, n - 1);
+  const pts = ev.map((r, i) => `${(i / dn * W).toFixed(1)},${(H / 2 - Math.max(-600, Math.min(600, val(r))) / 600 * (H / 2 - 4)).toFixed(1)}`);
+  let dots = '', list = '';
+  for (let i = 1; i < n; i++) {
+    const a = cl(val(ev[i-1])), b = cl(val(ev[i])), m = hist[i-1].color;
+    const loss = Math.max(0, m === 'w' ? a - b : b - a);
+    const mark = loss >= 300 ? '??' : loss >= 150 ? '?' : loss >= 70 ? '?!' : '';
+    fullMarks[i] = mark;
+    if (mark && m === myColor && loss >= 150) {
+      const [x, y] = pts[i].split(',');
+      dots += `<circle cx="${x}" cy="${y}" r="3.5" fill="#f55"/>`;
+      const bm = ev[i-1] && ev[i-1].best ? sanOf(fens[i-1], ev[i-1].best) : '-';
+      list += `<button data-i="${i}">${Math.ceil(i/2)}${i%2 ? '.' : '...'} ${hist[i-1].san}${mark}（-${(loss/100).toFixed(1)}）　最善: ${bm}</button>`;
+    }
+  }
+  $('graph').innerHTML = `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" width="100%" height="80">
+    <rect width="${W}" height="${H}" fill="#1b252f"/><line x1="0" y1="${H/2}" x2="${W}" y2="${H/2}" stroke="#46586a" stroke-width="1"/>
+    <polyline points="${pts.join(' ')}" fill="none" stroke="#eee" stroke-width="1.5"/>${dots}
+    <line id="gcur" x1="0" y1="0" x2="0" y2="${H}" stroke="#f6f669" stroke-width="1.5"/></svg>`;
+  $('blist').innerHTML = list ? '<div class="bt">あなたの悪手（タップで移動）</div>' + list : '<div class="bt">あなたの大きな悪手はありませんでした 👍</div>';
+  render();
+}
+function updGraphCur(){
+  const l = document.getElementById('gcur');
+  if (l && rv !== null && rvFens.length > 1) { const x = rv / (rvFens.length - 1) * 360; l.setAttribute('x1', x); l.setAttribute('x2', x); }
+}
+$('fullbtn').onclick = fullAnalyze;
+$('graph').addEventListener('click', e => {
+  if (!fullEv.length) return;
+  const r = e.currentTarget.getBoundingClientRect();
+  stepReview(Math.round((e.clientX - r.left) / r.width * (rvFens.length - 1)));
+});
+$('blist').addEventListener('click', e => { const b = e.target.closest('button'); if (b) stepReview(+b.dataset.i); });
+
+function pgnText(){ return game.pgn(); }
+async function copyPgn(){
+  const ta = $('pgnta');
+  try { await navigator.clipboard.writeText(pgnText()); return true; }
+  catch { try { ta.focus(); ta.select(); return document.execCommand('copy'); } catch { return false; } }
+}
+function showPgn(){
+  if (game.history().length === 0) { dialog('棋譜', '<p>まだ手がありません</p><button class="sm" id="cl">閉じる</button>', true); $('cl').onclick = closeDialog; return; }
+  dialog('棋譜（PGN）', `<textarea id="pgnta" readonly></textarea>
+    <a id="li" class="btn" href="https://lichess.org/paste" target="_blank" rel="noopener">コピーして Lichess を開く</a>
+    <button id="cp" class="sm">コピーのみ</button><button id="rvb2" class="sm">盤面を検討</button><button id="cl" class="sm">閉じる</button>
+    <p class="hint">Lichessの入力欄に貼り付け →「Request a computer analysis」にチェック →「Import game」</p>`, true);
+  $('pgnta').value = pgnText();
+  $('li').onclick = () => { copyPgn(); };   // 遷移は通常のリンク動作に任せる
+  $('cp').onclick = async () => { const ok = await copyPgn(); $('cp').textContent = ok ? 'コピーしました ✓' : '長押しで選択してコピー'; };
+  $('rvb2').onclick = () => { closeDialog(); startReview(); };
+  $('cl').onclick = closeDialog;
+}
+$('kifu').onclick = showPgn;
+$('review').onclick = () => { if (game.history().length) startReview(); };
 
 /* ---------- Buttons ---------- */
 $('elo').addEventListener('input', e => { S.elo = +e.target.value; store.set('elo', S.elo); showElo(); $('oppname').textContent = `相手: Stockfish ${S.elo}  ／  あなた: ${myColor==='w'?'白':'黒'}`; });
